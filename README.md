@@ -35,7 +35,7 @@ upstream yet, and the 5 GHz radio depends on an out-of-tree driver patch.
 | Ethernet (PPE, 2× QCA8081) | Works, both ports at 2.5 Gbit/s. Against an external 2.5 GbE host the WAN port receives 2.35 Gbit/s over four TCP streams and about 2.0 Gbit/s over one, and transmits 2.33 Gbit/s, with zero receive FIFO overflows |
 | USB 3.0 | Works: SuperSpeed and high-speed devices, UAS. The host controller is in both images; storage, filesystems and modem drivers are in the extended image |
 | Fan | Works (PWM, tachometer) |
-| Side screen (ST7789P3 76×284) | Driver built in: `/dev/fb0` is a landscape 284×76 RGB565 framebuffer, `/sys/class/backlight/backlight` (0–11). The stock image draws nothing on it; the extended image runs a spinner animation |
+| Side screen (ST7789P3 76×284) | Driver built in: `/dev/fb0` is a landscape 284×76 RGB565 framebuffer, `/sys/class/backlight/backlight` (0–11). The stock image draws nothing on it; the extended image shows router status pages |
 | Touch (CST816S) | Driver built in: `/dev/input/event0` reports `ABS_X`/`ABS_Y` in fb0 pixels, `BTN_TOUCH`, and the chip's swipe / long-press gestures as `KEY_UP`/`KEY_DOWN`/`KEY_LEFT`/`KEY_RIGHT`/`KEY_MENU` |
 | Buttons | Reset button; the two-position slide switch is `BTN_0` with `TYPE=switch` |
 | LEDs | None on this hardware |
@@ -106,9 +106,12 @@ Extended image, on top of stock:
   and `wireguard-tools`) and OpenVPN (`openvpn-openssl`,
   `luci-proto-openvpn`; OpenVPN is set up as an interface under Network →
   Interfaces, since LuCI no longer has a separate OpenVPN app).
+- **Tailscale:** `tailscale` (from the pinned packages feed) and
+  `luci-app-tailscale-community`. Log in with `tailscale up` over ssh, or from
+  LuCI → Services → Tailscale.
 - **Tools:** `openssl-util`, `tcpdump`, `nano`, `ethtool`; LuCI over HTTPS
   (`luci-ssl`).
-- **Side-screen spinner** (`slate-spinner`), installed and started at boot.
+- **Side-screen status pages** (`slate-status`), installed and started at boot.
 
 ModemManager is not included: it takes over modems that the QMI/MBIM
 protocols above expect to manage. Add `luci-proto-modemmanager` instead of
@@ -181,15 +184,27 @@ Both images expose the hardware:
   gesture keys listed above.
 
 The stock image draws nothing on the screen. The extended image runs
-`slate-spinner`: a cycling orange star beside a networking-themed phrase that
-changes every 5 s, and a trail of random characters under a finger on the
-screen. It is configured in `/etc/config/slate-spinner` (`enabled`,
-`rotation`, `brightness` 0–11, `touch`). To turn it off:
+`slate-status`, four pages of router status:
+
+1. **Status:** online/offline, WAN IPv4, uptime, CPU temperature.
+2. **Wi-Fi:** SSID, and channel and client count per band.
+3. **Traffic:** live WAN download/upload rates with a 60 s graph.
+4. **System:** memory use, load average, firmware version.
+
+Swipe left/right to change page, up/down to set the brightness; a long press
+turns the screen off and on, a tap wakes it. It dims after 30 s idle and
+switches the backlight off after 2 min. It reads `/proc`, `/sys`, `ubus` and
+`iw`; it never reads the Wi-Fi key. Configured in `/etc/config/slate-status`
+(`enabled`, `rotation`, `brightness` 1–11, `dim` and `off` in seconds, 0 =
+never), applied with `/etc/init.d/slate-status reload`. To turn it off:
 
 ```
-uci set slate-spinner.main.enabled=0 && uci commit slate-spinner
-/etc/init.d/slate-spinner stop
+uci set slate-status.main.enabled=0 && uci commit slate-status
+/etc/init.d/slate-status stop
 ```
+
+The original spinner demo (`package/utils/slate-spinner`) is still in the tree
+but not in the image; only one program can drive `/dev/fb0` at a time.
 
 ## Building
 
@@ -292,12 +307,13 @@ Everything is in the commits on top of `b12c854`:
 | `package/network/config/wifi-scripts/…` | `disassoc_low_ack` defaults to 0, so stations are not kicked on spurious low-ACK reports. Backported from openwrt-flint3 (`514fc35ed1`, `88d31e06f9`) |
 | `package/network/utils/iwinfo/patches/200`, `201` | device names for IPQ5332/QCN6432; scanning no longer leaves an interface up |
 | `package/firmware/ipq-wifi/…/board-glinet_gl-be3600.ipq5332` | 2.4 GHz board data container |
-| `package/utils/slate-spinner/` | the side-screen spinner (extended image) |
+| `package/utils/slate-status/` | the side-screen status pages (extended image) |
+| `package/utils/slate-spinner/` | the original side-screen spinner demo (not in an image) |
 | `files/lib/firmware/ath12k/{IPQ5332,QCN6432}/hw1.0/` | wireless firmware and the 5 GHz board data container |
 | `configs/` | build seeds: stock, extended, debug |
 | `feeds.conf.default` | package feeds pinned to the tested revisions |
 | `.gitignore` | re-includes `/files` so the firmware overlay is tracked |
-| `scripts/gl-be3600/` | NAND backup script; generators for patch 320, the board data containers and the spinner's font |
+| `scripts/gl-be3600/` | NAND backup script; generators for patch 320, the board data containers and the spinner's and status pages' fonts |
 
 ## Firmware and board data
 
@@ -316,6 +332,6 @@ found in the stock firmware; no licence is claimed for them.
 ## License
 
 OpenWrt is GPL-2.0 (see `COPYING` and `LICENSES/`); the device tree, patches,
-scripts and the spinner added here are under the same terms as the files they
-extend. The spinner's glyphs are rasterized from DejaVu Sans (Bitstream Vera
+scripts, the spinner and the status pages added here are under the same terms
+as the files they extend. The spinner's and status pages' glyphs are rasterized from DejaVu Sans (Bitstream Vera
 licence).
