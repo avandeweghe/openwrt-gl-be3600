@@ -8,24 +8,35 @@
  * discovery, the UTF-8 decoder, the anti-aliased glyph blending and the PPM
  * test output are taken from it.
  *
- * Four pages, cycled by swiping left/right (dots top right show which):
- *   1 Status   Online/Offline (WAN up), WAN IPv4, uptime, max CPU temp
- *   2 Wi-Fi    SSID, per band channel and client count
- *   3 Traffic  WAN down/up rate and a 60 s graph
- *   4 System   memory used, load average, firmware
+ * Six pages, cycled by swiping left/right (dots top right show which):
+ *   1 Status    Online/Offline (any uplink), its IPv4, uptime, max CPU temp
+ *   2 Wi-Fi     SSID, per band channel and client count
+ *   3 Join      QR code that joins the first enabled access point (-q 0
+ *               leaves this page out)
+ *   4 Tailscale on/off/log in, 100.x address, peers online, LAN route
+ *               shared, exit node in use (only when tailscaled is installed;
+ *               read from its LocalAPI socket, no process spawned)
+ *   5 Traffic   uplink down/up rate and a 60 s graph
+ *   6 System    memory used, load average, firmware
  *
  * Touch: a tap wakes the screen; swipe up/down changes the backlight level
  * (1..11, overlay bar for 1.5 s); a long press turns the screen off/on. The
- * screen dims after -d seconds and goes dark after -o seconds without touch.
+ * screen dims after -d seconds (not on the Join page, so the code stays
+ * scannable) and goes dark after -o seconds without touch.
  *
- * Data: /proc and /sys every second; ubus (WAN) and iw (Wi-Fi) every 5 s
- * while the screen is on. The Wi-Fi key and /etc/shadow are never read.
+ * Data: /proc and /sys every second; ubus (uplinks), iw (Wi-Fi) and
+ * `uci show wireless` (Join page) every 5 s while the screen is on. The Join
+ * page reads the AP's passphrase to encode it; it is kept only in memory and
+ * never logged or written out. /etc/shadow is never read.
  *
  *   slate-status [-f /dev/fb0] [-r 0|90|180|270] [-b brightness]
- *                [-i /dev/input/eventN] [-d dim_s] [-o off_s]
+ *                [-i /dev/input/eventN] [-d dim_s] [-o off_s] [-q 0|1]
  *                [-t prefix]   render the pages to prefix-N.ppm and exit:
- *                              1-4 pages, 5 brightness overlay, with -D
- *                              also 6-7 Status/Wi-Fi with WAN and 5G down
+ *                              1-6 pages, 7 brightness overlay, with -D
+ *                              also 8-10 Status/Wi-Fi/Tailscale with WAN,
+ *                              5G and Tailscale down
+ *                              (without -D the Join page holds the real
+ *                              passphrase as a QR code)
  *                [-D]          built-in demo data instead of the system's
  */
 #define _GNU_SOURCE
@@ -45,15 +56,22 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "font_status.h"
+#include "qrcodegen.h"
 
 #define CANVAS_W	284
 #define CANVAS_H	76
 
-#define NPAGES		4
+#define NPAGES		6
+enum { PAGE_STATUS, PAGE_WIFI, PAGE_JOIN, PAGE_TAILSCALE, PAGE_TRAFFIC, PAGE_SYSTEM };
+
+#define TS_SOCK		"/var/run/tailscale/tailscaled.sock"
 #define MIN_FRAME_MS	250	/* render at most ~4 fps */
 #define FAST_MS		1000	/* /proc, /sys, traffic sample */
 #define SLOW_MS		5000	/* ubus, iw (popen) */
@@ -105,6 +123,14 @@
 
 #define WIFI_N		2
 
+/*
+ * Join page: a Wi-Fi QR code (WIFI:T:..;S:..;P:..;;) at 2 px per module.
+ * Version 4 (33 modules) plus a 2-module quiet zone is 74 px, the most the
+ * 76 px panel holds, which fits a passphrase of up to ~45 characters.
+ */
+#define QR_MAX_VER	4
+#define QR_SCALE	2
+#define QR_QUIET	2
 struct rgb {
 	uint8_t r, g, b;
 };
@@ -328,6 +354,25 @@ struct sysdata {
 	char load[32];
 	char fw[96];
 	struct wifi wifi[WIFI_N];
+	struct join {
+		bool enabled;		/* the page is shown at all (-q) */
+		bool ok;		/* qr holds a code for ssid */
+		char ssid[33];
+		const char *msg;	/* why there is no code */
+		char payload[200];	/* last encoded text, to skip re-encoding */
+		uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VER)];
+	} join;
+	struct ts {
+		bool installed;		/* tailscaled exists on this system */
+		bool daemon;		/* its LocalAPI socket answered */
+		char state[24];		/* BackendState: Running, Stopped, NeedsLogin, ... */
+		bool online;		/* Self.Online: the control plane sees us */
+		char ip[48];		/* first Tailscale IP (the 100.x one) */
+		char host[64];
+		int peers, peers_online;
+		bool routes;		/* Self.PrimaryRoutes non-empty: LAN shared */
+		bool exit_node;		/* traffic goes out through an exit node */
+	} ts;
 	double rx_rate, tx_rate;	/* bytes/s */
 	float hist_rx[HIST], hist_tx[HIST];
 	int hist_n, hist_pos;
@@ -717,12 +762,313 @@ static void refresh_fast(struct sysdata *d, int64_t now)
 	sample_traffic(d, now);
 }
 
+/* --- Wi-Fi join QR code ------------------------------------------------ */
+
+/* append s to the payload, escaping the characters the WIFI: format reserves */
+static void qr_escape(char *out, size_t len, const char *s)
+{
+	size_t n = strlen(out);
+
+	for (; *s && n + 2 < len; s++) {
+		if (strchr("\\;,:\"", *s))
+			out[n++] = '\\';
+		out[n++] = *s;
+	}
+	out[n] = 0;
+}
+
+/*
+ * Encode the join code for one network. enc is the UCI encryption value
+ * ("psk2", "sae-mixed", "sae", "none", ... possibly with a "+cipher" suffix).
+ */
+static void join_build(struct join *j, const char *ssid, const char *key,
+		       const char *enc, bool hidden)
+{
+	uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(QR_MAX_VER)];
+	char payload[sizeof(j->payload)];
+	const char *t;
+
+	if (!enc[0] || !strncmp(enc, "none", 4) || !strncmp(enc, "owe", 3))
+		t = "nopass";
+	else if (!strncmp(enc, "sae-mixed", 9) || !strncmp(enc, "psk", 3))
+		t = "WPA";
+	else if (!strncmp(enc, "sae", 3))
+		t = "SAE";
+	else if (!strncmp(enc, "wep", 3))
+		t = "WEP";
+	else {
+		/* WPA-Enterprise: a QR code cannot carry the credentials */
+		j->ok = false;
+		j->msg = "Enterprise network";
+		j->payload[0] = 0;
+		snprintf(j->ssid, sizeof(j->ssid), "%s", ssid);
+		return;
+	}
+
+	snprintf(payload, sizeof(payload), "WIFI:T:%s;S:", t);
+	qr_escape(payload, sizeof(payload), ssid);
+	strncat(payload, ";", sizeof(payload) - strlen(payload) - 1);
+	if (strcmp(t, "nopass")) {
+		strncat(payload, "P:", sizeof(payload) - strlen(payload) - 1);
+		qr_escape(payload, sizeof(payload), key);
+		strncat(payload, ";", sizeof(payload) - strlen(payload) - 1);
+	}
+	if (hidden)
+		strncat(payload, "H:true;", sizeof(payload) - strlen(payload) - 1);
+	strncat(payload, ";", sizeof(payload) - strlen(payload) - 1);
+
+	snprintf(j->ssid, sizeof(j->ssid), "%s", ssid);
+	if (j->ok && !strcmp(payload, j->payload))
+		return;
+	snprintf(j->payload, sizeof(j->payload), "%s", payload);
+	/* lowest ECC that fits, raised as far as the chosen version allows */
+	j->ok = qrcodegen_encodeText(payload, tmp, j->qr, qrcodegen_Ecc_LOW, 1,
+				     QR_MAX_VER, qrcodegen_Mask_AUTO, true);
+	j->msg = j->ok ? NULL : "Passphrase too long";
+	if (!j->ok)
+		j->payload[0] = 0;
+	memset(tmp, 0, sizeof(tmp));
+	memset(payload, 0, sizeof(payload));
+}
+
+/* UCI value as `uci show` prints it: 'text', with ' written as '\'' */
+static void uci_unquote(const char *v, char *out, size_t len)
+{
+	size_t n = 0;
+
+	if (*v != '\'') {
+		snprintf(out, len, "%s", v);
+		return;
+	}
+	for (v++; *v && n < len - 1; v++) {
+		if (*v == '\'') {
+			if (!strncmp(v, "'\\''", 4)) {
+				out[n++] = '\'';
+				v += 3;
+				continue;
+			}
+			break;
+		}
+		out[n++] = *v;
+	}
+	out[n] = 0;
+}
+
+/* the first enabled access point in /etc/config/wireless */
+static void read_join(struct join *j)
+{
+	static char buf[16384];
+	struct iface {
+		char sec[32], mode[8], ssid[33], key[65], enc[24];
+		bool disabled, hidden;
+	} ifs[8];
+	int n = 0;
+	char *save, *line;
+
+	if (!j->enabled)
+		return;
+	memset(ifs, 0, sizeof(ifs));
+	if (!run_cmd("uci -q show wireless 2>/dev/null", buf, sizeof(buf))) {
+		j->ok = false;
+		j->msg = "No Wi-Fi config";
+		j->payload[0] = 0;
+		return;
+	}
+	for (line = strtok_r(buf, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save)) {
+		char *sec, *opt, *eq;
+		struct iface *f = NULL;
+
+		if (strncmp(line, "wireless.", 9))
+			continue;
+		sec = line + 9;
+		eq = strchr(sec, '=');
+		if (!eq)
+			continue;
+		*eq = 0;
+		opt = strchr(sec, '.');
+		if (!opt) {
+			if (!strcmp(eq + 1, "wifi-iface") && n < 8)
+				snprintf(ifs[n++].sec, sizeof(ifs[0].sec), "%s", sec);
+			continue;
+		}
+		*opt++ = 0;
+		for (int i = 0; i < n; i++)
+			if (!strcmp(ifs[i].sec, sec))
+				f = &ifs[i];
+		if (!f)
+			continue;
+		if (!strcmp(opt, "mode"))
+			uci_unquote(eq + 1, f->mode, sizeof(f->mode));
+		else if (!strcmp(opt, "ssid"))
+			uci_unquote(eq + 1, f->ssid, sizeof(f->ssid));
+		else if (!strcmp(opt, "key"))
+			uci_unquote(eq + 1, f->key, sizeof(f->key));
+		else if (!strcmp(opt, "encryption"))
+			uci_unquote(eq + 1, f->enc, sizeof(f->enc));
+		else if (!strcmp(opt, "disabled"))
+			f->disabled = !strcmp(eq + 1, "'1'");
+		else if (!strcmp(opt, "hidden"))
+			f->hidden = !strcmp(eq + 1, "'1'");
+	}
+
+	{
+		int i;
+
+		for (i = 0; i < n; i++)
+			if (!strcmp(ifs[i].mode, "ap") && !ifs[i].disabled &&
+			    ifs[i].ssid[0])
+				break;
+		if (i < n) {
+			join_build(j, ifs[i].ssid, ifs[i].key, ifs[i].enc,
+				   ifs[i].hidden);
+		} else {
+			j->ok = false;
+			j->msg = "No access point";
+			j->payload[0] = 0;
+		}
+	}
+	memset(ifs, 0, sizeof(ifs));
+	memset(buf, 0, sizeof(buf));
+}
+
+/* --- Tailscale ----------------------------------------------------------- */
+
+/*
+ * GET a LocalAPI path from tailscaled over its unix socket (HTTP/1.0, so the
+ * body is not chunked and ends at EOF). Returns the body length, 0 on error.
+ */
+static size_t ts_get(const char *path, char *buf, size_t len)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	struct timeval tv = { .tv_sec = 2 };
+	char req[160];
+	size_t n = 0;
+	ssize_t r;
+	char *body;
+	int fd;
+
+	buf[0] = 0;
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return 0;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", TS_SOCK);
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
+		close(fd);
+		return 0;
+	}
+	snprintf(req, sizeof(req),
+		 "GET %s HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n", path);
+	if (write(fd, req, strlen(req)) != (ssize_t)strlen(req)) {
+		close(fd);
+		return 0;
+	}
+	while (n < len - 1 && (r = read(fd, buf + n, len - 1 - n)) > 0)
+		n += r;
+	close(fd);
+	buf[n] = 0;
+	if (strncmp(buf, "HTTP/1.", 7) || strncmp(buf + 9, "200", 3))
+		return 0;
+	body = strstr(buf, "\r\n\r\n");
+	if (!body)
+		return 0;
+	body += 4;
+	n -= body - buf;
+	memmove(buf, body, n + 1);
+	return n;
+}
+
+/* the first string in the JSON array that follows "key" */
+static bool json_first_str(const char *p, const char *key, char *out, size_t len)
+{
+	char pat[48];
+	const char *s;
+	size_t n = 0;
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	s = strstr(p, pat);
+	if (!s)
+		return false;
+	s += strlen(pat);
+	while (*s == ' ' || *s == '\t' || *s == '\n' || *s == ':')
+		s++;
+	if (*s++ != '[')
+		return false;
+	while (*s == ' ' || *s == '\t' || *s == '\n')
+		s++;
+	if (*s++ != '"')
+		return false;
+	while (*s && *s != '"' && n < len - 1)
+		out[n++] = *s++;
+	out[n] = 0;
+	return n > 0;
+}
+
+static void read_ts(struct ts *t)
+{
+	static char buf[262144];
+	char *self, *peer, *user, *p;
+
+	memset(t, 0, sizeof(*t));
+	t->installed = !access("/usr/sbin/tailscaled", X_OK);
+	if (!t->installed || !ts_get("/localapi/v0/status", buf, sizeof(buf)))
+		return;
+	t->installed = t->daemon = true;
+	json_str(buf, "BackendState", t->state, sizeof(t->state));
+	json_first_str(buf, "TailscaleIPs", t->ip, sizeof(t->ip));
+
+	/* top-level order: ..., Self, ExitNodeStatus, ..., Peer, User, ... */
+	self = strstr(buf, "\"Self\"");
+	peer = strstr(buf, "\"Peer\"");
+	user = peer ? strstr(peer, "\"User\"") : NULL;
+	if (self) {
+		char *end = peer && peer > self ? peer : NULL;
+		char save = 0;
+
+		if (end) {
+			save = *end;
+			*end = 0;	/* keep the Self searches out of the peers */
+		}
+		json_str(self, "HostName", t->host, sizeof(t->host));
+		t->online = json_true(self, "Online");
+		{
+			char r[48];
+
+			t->routes = json_first_str(self, "PrimaryRoutes", r, sizeof(r));
+		}
+		p = strstr(self, "\"ExitNodeStatus\"");
+		if (p) {
+			p += strlen("\"ExitNodeStatus\"");
+			while (*p == ' ' || *p == '\t' || *p == '\n' || *p == ':')
+				p++;
+			t->exit_node = *p == '{';
+		}
+		if (end)
+			*end = save;
+	}
+	if (peer) {
+		if (user)
+			*user = 0;
+		for (p = strstr(peer, "\"Online\""); p; p = strstr(p + 1, "\"Online\"")) {
+			t->peers++;
+			if (json_true(p, "Online"))
+				t->peers_online++;
+		}
+		if (user)
+			*user = '"';
+	}
+}
+
 /* every 5 s while the screen is on: popen */
 static void refresh_slow(struct sysdata *d)
 {
+	read_ts(&d->ts);
 	read_wan(d);
 	for (int i = 0; i < WIFI_N; i++)
 		read_wifi(&d->wifi[i]);
+	read_join(&d->join);
 }
 
 static void data_init(struct sysdata *d)
@@ -734,6 +1080,8 @@ static void data_init(struct sysdata *d)
 	d->wifi[0].band = "2.4G";
 	d->wifi[1].ifname = "phy1-ap0";
 	d->wifi[1].band = "5G";
+	d->join.enabled = true;
+	d->join.msg = "Reading Wi-Fi config";
 }
 
 /* --- demo data (-D) ------------------------------------------------------ */
@@ -768,6 +1116,13 @@ static void demo_fill(struct sysdata *d)
 	snprintf(d->wifi[1].ssid, sizeof(d->wifi[1].ssid), "Slate-Home");
 	d->wifi[1].channel = 40;
 	d->wifi[1].clients = 2;
+	join_build(&d->join, "Slate-Home", "demo-passphrase-1234", "sae-mixed", false);
+	d->ts.installed = d->ts.daemon = d->ts.online = d->ts.routes = true;
+	snprintf(d->ts.state, sizeof(d->ts.state), "Running");
+	snprintf(d->ts.ip, sizeof(d->ts.ip), "100.101.102.103");
+	snprintf(d->ts.host, sizeof(d->ts.host), "slate-home");
+	d->ts.peers = 6;
+	d->ts.peers_online = 3;
 	d->hist_n = d->hist_pos = 0;
 	for (int t = 0; t < HIST; t++) {
 		d->rx_rate = demo_rx(t);
@@ -838,13 +1193,25 @@ struct ui {
 	bool flip_lr, flip_ud;
 };
 
+static bool join_enabled;	/* the Wi-Fi QR page is in the rotation (-q) */
+static bool ts_page;		/* tailscaled is installed: show its page */
+
+static bool page_on(int p)
+{
+	return (p != PAGE_JOIN || join_enabled) && (p != PAGE_TAILSCALE || ts_page);
+}
+
 static void draw_dots(int page)
 {
-	int x0 = CANVAS_W - MARGIN - DOTS_W + 3;
+	int n = 0, x0, k = 0;
 
 	for (int i = 0; i < NPAGES; i++)
-		fill_circle(x0 + i * DOT_STEP + 0.5f, DOT_Y + 0.5f, DOT_R,
-			    i == page ? &c_white : &c_dim);
+		n += page_on(i);
+	x0 = CANVAS_W - MARGIN - (DOT_STEP * (n - 1) + 6) + 3;
+	for (int i = 0; i < NPAGES; i++)
+		if (page_on(i))
+			fill_circle(x0 + k++ * DOT_STEP + 0.5f, DOT_Y + 0.5f, DOT_R,
+				    i == page ? &c_white : &c_dim);
 }
 
 static void label(int x, int base, const char *s)
@@ -881,6 +1248,90 @@ static void page_status(const struct sysdata *d)
 	draw_text(&sg_text, x + 38, ROW2_BASE, buf,
 		  d->have_temp && d->temp_mc >= 85000 ? &c_red :
 		  d->have_temp && d->temp_mc >= 75000 ? &c_amber : &c_white, 0);
+}
+
+/* white quiet zone, then dark modules: phones need dark-on-light */
+static void page_join(const struct sysdata *d)
+{
+	const struct join *j = &d->join;
+	int size, side, x0, y0, tx;
+
+	if (!j->ok) {
+		draw_text(&sg_head, MARGIN, HEAD_BASE, "Join Wi-Fi", &c_white, HEAD_MAX_W);
+		if (j->ssid[0])
+			draw_text(&sg_text, MARGIN, ROW1_BASE, j->ssid, &c_white,
+				  CANVAS_W - 2 * MARGIN);
+		draw_text(&sg_text, MARGIN, ROW2_BASE, j->msg ? j->msg : "No code",
+			  &c_label, 0);
+		return;
+	}
+
+	size = qrcodegen_getSize(j->qr);
+	side = (size + 2 * QR_QUIET) * QR_SCALE;
+	x0 = MARGIN;
+	y0 = (CANVAS_H - side) / 2;
+	fill_rect(x0, y0, side, side, &c_white, 1.0f);
+	for (int y = 0; y < size; y++)
+		for (int x = 0; x < size; x++)
+			if (qrcodegen_getModule(j->qr, x, y)) {
+				static const struct rgb black = { 0, 0, 0 };
+
+				fill_rect(x0 + (QR_QUIET + x) * QR_SCALE,
+					  y0 + (QR_QUIET + y) * QR_SCALE,
+					  QR_SCALE, QR_SCALE, &black, 1.0f);
+			}
+
+	tx = x0 + side + 10;
+	draw_text(&sg_head, tx, HEAD_BASE, "Join Wi-Fi", &c_white,
+		  CANVAS_W - tx - MARGIN - DOTS_W - 4);
+	draw_text(&sg_text, tx, ROW1_BASE, j->ssid, &c_white, CANVAS_W - tx - MARGIN);
+	draw_text(&sg_text, tx, ROW2_BASE, "Scan with camera", &c_label,
+		  CANVAS_W - tx - MARGIN);
+}
+
+static void page_tailscale(const struct sysdata *d)
+{
+	const struct ts *t = &d->ts;
+	const struct rgb *col = &c_label;
+	const char *head = "Tailscale off";
+	char buf[48];
+	bool up = false;
+
+	if (t->daemon) {
+		if (!strcmp(t->state, "Running")) {
+			up = true;
+			head = t->online ? "Tailscale on" : "Tailscale: no link";
+			col = t->online ? &c_green : &c_amber;
+		} else if (!strncmp(t->state, "Needs", 5)) {
+			head = "Tailscale: log in";
+			col = &c_amber;
+		} else if (strcmp(t->state, "Stopped")) {
+			head = "Tailscale starting";
+			col = &c_amber;
+		}
+	}
+	draw_text(&sg_head, MARGIN, HEAD_BASE, head, col, HEAD_MAX_W);
+
+	if (!up) {
+		draw_text(&sg_text, MARGIN, ROW1_BASE,
+			  t->daemon ? "not connected" : "service stopped", &c_label, 0);
+		return;
+	}
+
+	label(MARGIN, ROW1_BASE, "IP");
+	draw_text(&sg_text, VAL_X, ROW1_BASE, t->ip[0] ? t->ip : "-", &c_white,
+		  t->exit_node ? 170 - VAL_X - 6 : CANVAS_W - VAL_X - MARGIN);
+	if (t->exit_node) {
+		label(170, ROW1_BASE, "Exit");
+		draw_text(&sg_text, 170 + 38, ROW1_BASE, "on", &c_amber, 0);
+	}
+
+	label(MARGIN, ROW2_BASE, "Peers");
+	snprintf(buf, sizeof(buf), "%d/%d", t->peers_online, t->peers);
+	draw_text(&sg_text, VAL_X, ROW2_BASE, buf, &c_white, 0);
+	label(170, ROW2_BASE, "LAN");
+	draw_text(&sg_text, 170 + 38, ROW2_BASE, t->routes ? "shared" : "-",
+		  t->routes ? &c_white : &c_label, 0);
 }
 
 static void page_wifi(const struct sysdata *d)
@@ -1041,13 +1492,19 @@ static void compose(const struct ui *ui, const struct sysdata *d, int64_t now)
 {
 	memset(canvas, 0, sizeof(canvas));
 	switch (ui->page) {
-	case 0:
+	case PAGE_STATUS:
 		page_status(d);
 		break;
-	case 1:
+	case PAGE_WIFI:
 		page_wifi(d);
 		break;
-	case 2:
+	case PAGE_JOIN:
+		page_join(d);
+		break;
+	case PAGE_TAILSCALE:
+		page_tailscale(d);
+		break;
+	case PAGE_TRAFFIC:
 		page_traffic(d);
 		break;
 	default:
@@ -1227,7 +1684,9 @@ static void idle_check(struct ui *ui, int64_t now)
 {
 	int64_t idle = now - ui->last_input;
 
-	if (ui->pwr == PWR_ON && ui->dim_ms > 0 && idle >= ui->dim_ms) {
+	/* a dimmed QR code is hard to scan: the join page stays bright until off */
+	if (ui->pwr == PWR_ON && ui->dim_ms > 0 && idle >= ui->dim_ms &&
+	    ui->page != PAGE_JOIN) {
 		ui->pwr = PWR_DIM;
 		set_backlight(ui, ui->brightness < DIM_LEVEL ? ui->brightness : DIM_LEVEL);
 	}
@@ -1288,7 +1747,9 @@ static void touch_open(struct touch *t, int64_t now)
 
 static void change_page(struct ui *ui, int delta)
 {
-	ui->page = (ui->page + delta + NPAGES) % NPAGES;
+	do
+		ui->page = (ui->page + delta + NPAGES) % NPAGES;
+	while (!page_on(ui->page));
 	ui->dirty = true;
 }
 
@@ -1367,13 +1828,16 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: slate-status [-f fbdev] [-r 0|90|180|270] [-b brightness]\n"
-		"                    [-i touchdev] [-d dim_s] [-o off_s] [-t prefix] [-D]\n"
+		"                    [-i touchdev] [-d dim_s] [-o off_s] [-q 0|1]\n"
+		"                    [-t prefix] [-D]\n"
 		"  -f  framebuffer device (default /dev/fb0)\n"
 		"  -r  canvas rotation into the framebuffer (default 0)\n"
 		"  -b  backlight level 1-11 (default %d)\n"
 		"  -i  touch input node (default: the CST816x node, found by name)\n"
 		"  -d  dim after this many idle seconds, 0 = never (default %d)\n"
 		"  -o  backlight off after this many idle seconds, 0 = never (default %d)\n"
+		"  -q  Wi-Fi join QR page (first enabled AP, read from UCI): 1 = show\n"
+		"      (default), 0 = leave it out\n"
 		"  -t  test: write every page to prefix-N.ppm and exit\n"
 		"  -D  demo data instead of the system's\n",
 		DEF_BRIGHTNESS, DEF_DIM_S, DEF_OFF_S);
@@ -1399,7 +1863,8 @@ int main(int argc, char **argv)
 	struct sigaction sa;
 	int64_t now, next_fast, next_slow, last_render;
 
-	while ((opt = getopt(argc, argv, "f:r:b:i:d:o:t:Dh")) != -1) {
+	join_enabled = true;
+	while ((opt = getopt(argc, argv, "f:r:b:i:d:o:q:t:Dh")) != -1) {
 		switch (opt) {
 		case 'f':
 			fbpath = optarg;
@@ -1427,6 +1892,9 @@ int main(int argc, char **argv)
 		case 'o':
 			ui.off_ms = atoi(optarg) * 1000;
 			break;
+		case 'q':
+			join_enabled = atoi(optarg) != 0;
+			break;
 		case 't':
 			test_prefix = optarg;
 			break;
@@ -1446,6 +1914,8 @@ int main(int argc, char **argv)
 	ui.flip_ud = SWIPE_FLIP_UD ^ (rotation == 180);
 
 	data_init(&d);
+	d.join.enabled = join_enabled;
+	ts_page = demo || !access("/usr/sbin/tailscaled", X_OK);
 	if (demo) {
 		demo_fill(&d);
 	} else {
@@ -1464,6 +1934,8 @@ int main(int argc, char **argv)
 			refresh_fast(&d, now);
 		}
 		for (int p = 0; p < NPAGES; p++) {
+			if (!page_on(p))
+				continue;
 			ui.page = p;
 			compose(&ui, &d, now);
 			snprintf(path, sizeof(path), "%s-%d.ppm", test_prefix, n++);
@@ -1482,8 +1954,9 @@ int main(int argc, char **argv)
 			d.wan_up = false;
 			d.wan_ip[0] = 0;
 			d.wifi[1].on = false;
-			for (int p = 0; p < 2; p++) {
-				ui.page = p;
+			d.ts.daemon = false;
+			for (int p = 0; p < 3; p++) {
+				ui.page = p < 2 ? p : PAGE_TAILSCALE;
 				compose(&ui, &d, now);
 				snprintf(path, sizeof(path), "%s-%d.ppm", test_prefix, n++);
 				if (write_ppm(path))

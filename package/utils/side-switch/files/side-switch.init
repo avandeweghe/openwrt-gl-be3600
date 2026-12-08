@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# Apply the side switch's position at boot, in case it moved while the router
+# was off. Runs after tailscale (START=80); moving the switch later is handled
+# by /etc/rc.button/BTN_0.
+
+START=81
+
+boot() {
+	/usr/libexec/side-switch apply
+}
+
+start() {
+	/usr/libexec/side-switch apply
+}

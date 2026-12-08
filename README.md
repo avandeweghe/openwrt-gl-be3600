@@ -185,21 +185,31 @@ Both images expose the hardware:
   gesture keys listed above.
 
 The stock image draws nothing on the screen. The extended image runs
-`slate-status`, four pages of router status:
+`slate-status`, six pages of router status:
 
 1. **Status:** online/offline, uplink IPv4, uptime, CPU temperature.
    "Online" means some interface (`wan`, `wan6`, a USB tether or modem) is up
    with a default route; the row shows the one in use, labelled WAN or USB.
 2. **Wi-Fi:** SSID, and channel and client count per band.
-3. **Traffic:** live WAN download/upload rates with a 60 s graph.
-4. **System:** memory use, load average, firmware version.
+3. **Join:** a QR code for the first enabled access point; a phone camera
+   scans it to join the Wi-Fi. It encodes the passphrase, so anyone who can
+   see the screen can join; set `wifi_qr` to 0 to leave the page out. The
+   page does not dim, so the code stays scannable, but it still switches off
+   after the idle timeout.
+4. **Tailscale:** on / off / log in needed, the router's 100.x address,
+   tailnet devices online, whether the LAN route is shared, and an exit
+   node in use. Read from tailscaled's LocalAPI socket; shown only when
+   Tailscale is installed.
+5. **Traffic:** live uplink download/upload rates with a 60 s graph.
+6. **System:** memory use, load average, firmware version.
 
 Swipe left/right to change page, up/down to set the brightness; a long press
 turns the screen off and on, a tap wakes it. It dims after 30 s idle and
-switches the backlight off after 2 min. It reads `/proc`, `/sys`, `ubus` and
-`iw`; it never reads the Wi-Fi key. Configured in `/etc/config/slate-status`
-(`enabled`, `rotation`, `brightness` 1–11, `dim` and `off` in seconds, 0 =
-never), applied with `/etc/init.d/slate-status reload`. To turn it off:
+switches the backlight off after 2 min. It reads `/proc`, `/sys`, `ubus`, `iw`
+and `uci show wireless`; the passphrase stays in its memory for the Join page
+and is never logged. Configured in `/etc/config/slate-status` (`enabled`,
+`rotation`, `brightness` 1–11, `dim` and `off` in seconds, 0 = never,
+`wifi_qr` 0/1), applied with `/etc/init.d/slate-status reload`. To turn it off:
 
 ```
 uci set slate-status.main.enabled=0 && uci commit slate-status
@@ -208,6 +218,23 @@ uci set slate-status.main.enabled=0 && uci commit slate-status
 
 The original spinner demo (`package/utils/slate-spinner`) is still in the tree
 but not in the image; only one program can drive `/dev/fb0` at a time.
+
+### Slide switch
+
+In the extended image the two-position switch on the side turns Tailscale
+on and off (`side-switch`): in the ON position the service is started and
+enabled at boot, in the other it is stopped and disabled. The position is
+applied again at boot, in case it moved while the router was off. Settings
+in `/etc/config/side-switch`:
+
+```
+uci set side-switch.main.on_position=front   # default back
+uci set side-switch.main.action=none         # switch does nothing
+uci commit side-switch
+```
+
+With the switch in the OFF position, starting Tailscale from LuCI or the
+shell works until the next boot or switch move.
 
 ## Building
 
@@ -318,7 +345,8 @@ Everything is in the commits on top of `b12c854`:
 | `package/network/config/wifi-scripts/…` | `disassoc_low_ack` defaults to 0, so stations are not kicked on spurious low-ACK reports. Backported from openwrt-flint3 (`514fc35ed1`, `88d31e06f9`) |
 | `package/network/utils/iwinfo/patches/200`, `201` | device names for IPQ5332/QCN6432; scanning no longer leaves an interface up |
 | `package/firmware/ipq-wifi/…/board-glinet_gl-be3600.ipq5332` | 2.4 GHz board data container |
-| `package/utils/slate-status/` | the side-screen status pages (extended image) |
+| `package/utils/slate-status/` | the side-screen status pages (extended image); `src/qrcodegen.[ch]` is Project Nayuki's QR Code generator v1.8.0 (MIT) |
+| `package/utils/side-switch/` | the slide switch as a Tailscale on/off control: `/etc/rc.button/BTN_0`, re-applied at boot (extended image) |
 | `package/utils/slate-spinner/` | the original side-screen spinner demo (not in an image) |
 | `files/lib/firmware/ath12k/{IPQ5332,QCN6432}/hw1.0/` | wireless firmware and the 5 GHz board data container |
 | `configs/` | build seeds: stock, extended, debug |
