@@ -1,0 +1,43 @@
+From: avandeweghe <1706945+avandeweghe@users.noreply.github.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: spread the Tx completion interrupts
+
+Main's 0368 spreads the EDMA Rx descriptor interrupts over the CPUs but
+leaves every Tx completion interrupt on CPU0. Give each Tx completion
+ring the same round-robin affinity hint, and clear it before the IRQ is
+freed on the error path and in edma_destroy().
+
+Carried from the GL-BE3600 fork, where 0379 set both hints.
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
+@@ -439,6 +439,13 @@ static int edma_irq_register(void)
+ 		}
+ 		txcmpl_irqs++;
+ 
++		/* Tx completion ring i is paired with the Tx queue of CPU
++		 * i % num_possible_cpus() (see edma_tx_complete()), so service
++		 * it on that CPU instead of leaving all rings on the boot CPU.
++		 */
++		irq_set_affinity_and_hint(edma_ctx->intr_info.intr_txcmpl[i],
++					  cpumask_of(i % num_possible_cpus()));
++
+ 		pr_debug("TXCMPL ring: %d IRQ:%d request success: %s\n",
+ 			 txcmpl->ring_start + i,
+ 			 edma_ctx->intr_info.intr_txcmpl[i],
+@@ -518,6 +525,7 @@ rx_irq_fail:
+ txcmpl_irq_fail:
+ 	for (i = 0; i < txcmpl_irqs; i++) {
+ 		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
+ 		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
+ 			 (void *)&edma_ctx->txcmpl_rings[i]);
+ 	}
+@@ -845,7 +853,7 @@ void edma_destroy(struct ppe_device *ppe
+ 	/* Free IRQ for Tx cmpl rings. */
+ 	for (i = 0; i < txcmpl->num_rings; i++) {
+ 		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
+-
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
+ 		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
+ 			 (void *)&edma_ctx->txcmpl_rings[i]);
+ 		kfree(edma_txcmpl_irq_name[i]);
