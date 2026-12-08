@@ -316,9 +316,10 @@ struct wifi {
 };
 
 struct sysdata {
-	bool wan_up;
+	bool wan_up;		/* some interface holds a default route */
 	char wan_ip[48];
-	char wan_dev[32];	/* l3_device, or "wan" */
+	char wan_dev[32];	/* l3_device of the uplink in use, or "wan" */
+	char wan_label[8];	/* "WAN", or "USB" for a tethered phone/modem */
 	double uptime;
 	bool have_temp;
 	int temp_mc;
@@ -438,29 +439,103 @@ static void sanitize_ifname(char *s)
 		}
 }
 
+static long json_int(const char *p, const char *key, long dflt)
+{
+	char pat[48];
+	const char *s;
+
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	s = strstr(p, pat);
+	if (!s)
+		return dflt;
+	s += strlen(pat);
+	while (*s == ' ' || *s == '\t' || *s == '\n' || *s == ':')
+		s++;
+	return (*s == '-' || (*s >= '0' && *s <= '9')) ? strtol(s, NULL, 10) : dflt;
+}
+
+/* does the active "route" array of one interface hold a default route? */
+static bool has_default_route(const char *obj)
+{
+	const char *r = strstr(obj, "\"route\"");
+	const char *end, *t;
+
+	if (!r)
+		return false;
+	end = strchr(r, ']');	/* route entries contain no arrays */
+	for (t = strstr(r, "\"target\""); t && (!end || t < end);
+	     t = strstr(t + 1, "\"target\"")) {
+		char tgt[48];
+
+		if (json_str(t, "target", tgt, sizeof(tgt)) &&
+		    (!strcmp(tgt, "0.0.0.0") || !strcmp(tgt, "::")) &&
+		    json_int(t, "mask", -1) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Online when any interface netifd manages (wan, wan6, tether_ios,
+ * tether_android, a modem, ...) is up with a default route. Of those, show
+ * the one with the lowest metric that has an IPv4 address: that is the
+ * uplink the kernel uses.
+ */
 static void read_wan(struct sysdata *d)
 {
-	char buf[8192], dev[32] = "";
-	const char *p;
+	static char buf[65536];
+	char *seg, *next;
+	long best_metric = 0;
+	bool best_v4 = false;
 
 	d->wan_up = false;
 	d->wan_ip[0] = 0;
-	if (!run_cmd("ubus -t 2 call network.interface.wan status 2>/dev/null",
+	snprintf(d->wan_label, sizeof(d->wan_label), "WAN");
+	if (!run_cmd("ubus -t 2 call network.interface dump 2>/dev/null",
 		     buf, sizeof(buf)))
 		return;
-	d->wan_up = json_true(buf, "up");
-	p = strstr(buf, "\"ipv4-address\"");
-	if (p) {
-		const char *end = strchr(p, ']');
-		const char *a = strstr(p, "\"address\"");
 
-		if (a && (!end || a < end))
-			json_str(a, "address", d->wan_ip, sizeof(d->wan_ip));
-	}
-	if (json_str(buf, "l3_device", dev, sizeof(dev))) {
-		sanitize_ifname(dev);
-		if (dev[0])
-			snprintf(d->wan_dev, sizeof(d->wan_dev), "%s", dev);
+	/* each interface object starts with its "interface": "<name>" key */
+	for (seg = strstr(buf, "\"interface\""); seg; seg = next) {
+		char name[32], ip[48] = "", dev[32] = "";
+		const char *p;
+		long metric;
+		bool v4;
+
+		next = strstr(seg + 1, "\"interface\"");
+		if (next)
+			*next = 0;	/* bound the searches to this object */
+		if (!json_str(seg, "interface", name, sizeof(name)) ||
+		    !json_true(seg, "up") || !has_default_route(seg))
+			goto restore;
+
+		p = strstr(seg, "\"ipv4-address\"");
+		if (p) {
+			const char *end = strchr(p, ']');
+			const char *a = strstr(p, "\"address\"");
+
+			if (a && (!end || a < end))
+				json_str(a, "address", ip, sizeof(ip));
+		}
+		v4 = ip[0] != 0;
+		metric = json_int(seg, "metric", 0);
+		if (d->wan_up && (best_v4 > v4 || (best_v4 == v4 && metric >= best_metric)))
+			goto restore;
+
+		d->wan_up = true;
+		best_v4 = v4;
+		best_metric = metric;
+		snprintf(d->wan_ip, sizeof(d->wan_ip), "%s", ip);
+		snprintf(d->wan_label, sizeof(d->wan_label), "%s",
+			 strncmp(name, "wan", 3) ? "USB" : "WAN");
+		if (json_str(seg, "l3_device", dev, sizeof(dev))) {
+			sanitize_ifname(dev);
+			if (dev[0])
+				snprintf(d->wan_dev, sizeof(d->wan_dev), "%s", dev);
+		}
+restore:
+		if (next)
+			*next = '"';
 	}
 }
 
@@ -785,7 +860,7 @@ static void page_status(const struct sysdata *d)
 	draw_text(&sg_head, MARGIN, HEAD_BASE, d->wan_up ? "Online" : "Offline",
 		  d->wan_up ? &c_green : &c_red, HEAD_MAX_W);
 
-	label(MARGIN, ROW1_BASE, "WAN");
+	label(MARGIN, ROW1_BASE, d->wan_label[0] ? d->wan_label : "WAN");
 	if (d->wan_ip[0])
 		draw_text(&sg_text, VAL_X, ROW1_BASE, d->wan_ip, &c_white,
 			  CANVAS_W - VAL_X - MARGIN);

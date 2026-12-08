@@ -187,7 +187,9 @@ Both images expose the hardware:
 The stock image draws nothing on the screen. The extended image runs
 `slate-status`, four pages of router status:
 
-1. **Status:** online/offline, WAN IPv4, uptime, CPU temperature.
+1. **Status:** online/offline, uplink IPv4, uptime, CPU temperature.
+   "Online" means some interface (`wan`, `wan6`, a USB tether or modem) is up
+   with a default route; the row shows the one in use, labelled WAN or USB.
 2. **Wi-Fi:** SSID, and channel and client count per band.
 3. **Traffic:** live WAN download/upload rates with a 60 s graph.
 4. **System:** memory use, load average, firmware version.
