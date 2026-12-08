@@ -1,0 +1,64 @@
+golang 1.27.4, tailscale 1.106.4
+
+Backported from openwrt/packages (712ee13..bff6d6593):
+  db68036ba5 golang: bump 1.27 to 1.27.4
+  bff6d6593f tailscale: update to 1.106.4
+tailscale 1.106.4 needs go >= 1.27.4.
+
+diff --git a/lang/golang/golang-version.mk b/lang/golang/golang-version.mk
+index 6bcdd2c..bafbbef 100644
+--- a/lang/golang/golang-version.mk
++++ b/lang/golang/golang-version.mk
+@@ -33,6 +33,7 @@ define Package/$(PKG_NAME)/Default
+   TITLE:=Go programming language
+   URL:=https://go.dev/
+   DEPENDS:=$(GO_ARCH_DEPENDS)
++  $(if $(PKG_HOST_ONLY),BUILDONLY:=1)
+ endef
+ 
+ define Package/$(PKG_NAME)/Default/description
+diff --git a/lang/golang/golang1.27/Makefile b/lang/golang/golang1.27/Makefile
+index a182a27..da8f869 100644
+--- a/lang/golang/golang1.27/Makefile
++++ b/lang/golang/golang1.27/Makefile
+@@ -8,10 +8,10 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=golang1.27
+ GO_VERSION_MAJOR_MINOR:=1.27
+-GO_VERSION_PATCH:=0
++GO_VERSION_PATCH:=4
+ GO_VERSION_RC:=
+ GO_BOOTSTRAP_VERSION:=bootstrap
+-PKG_HASH:=7002403d7cc44529ef6d26f69a44818263395ead7c16c05a5808ae047ebeb0e5
++PKG_HASH:=73cfb8571aec0c01177687db87163d46aa20e9779672772891aa17654d9a6099
+ 
+ PKG_VERSION:=$(GO_VERSION_MAJOR_MINOR)$(if $(GO_VERSION_RC),.0)$(if $(GO_VERSION_PATCH),.$(GO_VERSION_PATCH))
+ PKG_FILE_VERSION:=$(GO_VERSION_MAJOR_MINOR)$(if $(GO_VERSION_RC),rc$(GO_VERSION_RC))$(if $(GO_VERSION_PATCH),.$(GO_VERSION_PATCH))
+diff --git a/net/tailscale/Makefile b/net/tailscale/Makefile
+index 6c9d1d9..64e241f 100644
+--- a/net/tailscale/Makefile
++++ b/net/tailscale/Makefile
+@@ -8,12 +8,12 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=tailscale
+-PKG_VERSION:=1.102.2
++PKG_VERSION:=1.106.4
+ PKG_RELEASE:=1
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+ PKG_SOURCE_URL:=https://codeload.github.com/tailscale/tailscale/tar.gz/v$(PKG_VERSION)?
+-PKG_HASH:=66c447b5555aa89e0690dc21e0ec59421302ceaa982f3ccc0df686b16f5d5505
++PKG_HASH:=6bfa4ff98d97323bce5d6628b02263f6aa01ca9e956bcea1483ac8f68165a66b
+ 
+ PKG_MAINTAINER:=Zephyr Lykos <self@mochaa.ws>, \
+ 		Sandro Jäckel <sandro.jaeckel@gmail.com>
+@@ -29,7 +29,7 @@ PKG_BUILD_FLAGS:=no-mips16
+ GO_PKG:=tailscale.com/cmd/tailscaled
+ GO_PKG_LDFLAGS:=-X 'tailscale.com/version.longStamp=$(PKG_VERSION)-$(PKG_RELEASE) (OpenWrt)'
+ GO_PKG_LDFLAGS_X:=tailscale.com/version.shortStamp=$(PKG_VERSION)
+-GO_PKG_TAGS:=ts_include_cli,ts_omit_aws,ts_omit_bird,ts_omit_completion,ts_omit_kube,ts_omit_systray,ts_omit_taildrop,ts_omit_tap,ts_omit_tpm
++GO_PKG_TAGS:=ts_include_cli,ts_omit_aws,ts_omit_bird,ts_omit_clientupdate,ts_omit_completion,ts_omit_flashappliance,ts_omit_kube,ts_omit_systray,ts_omit_taildrop,ts_omit_tap,ts_omit_tpm
+ 
+ include $(INCLUDE_DIR)/package.mk
+ include ../../lang/golang/golang-package.mk

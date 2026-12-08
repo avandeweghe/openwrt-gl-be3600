@@ -106,7 +106,8 @@ Extended image, on top of stock:
   and `wireguard-tools`) and OpenVPN (`openvpn-openssl`,
   `luci-proto-openvpn`; OpenVPN is set up as an interface under Network →
   Interfaces, since LuCI no longer has a separate OpenVPN app).
-- **Tailscale:** `tailscale` (from the pinned packages feed) and
+- **Tailscale:** `tailscale` 1.106.4 (the pinned packages feed plus the
+  backport in `feeds-patches/packages/`, which also moves Go to 1.27.4) and
   `luci-app-tailscale-community`. Log in with `tailscale up` over ssh, or from
   LuCI → Services → Tailscale.
 - **Tools:** `openssl-util`, `tcpdump`, `nano`, `ethtool`; LuCI over HTTPS
@@ -215,7 +216,9 @@ python3-setuptools rsync swig unzip zlib1g-dev file wget`.
 ```
 git clone -b gl-be3600 https://github.com/fivefold3/openwrt-gl-be3600.git
 cd openwrt-gl-be3600
-./scripts/feeds update -a && ./scripts/feeds install -a
+./scripts/feeds update -a
+./scripts/gl-be3600/apply-feed-patches.sh
+./scripts/feeds install -a
 
 # stock image
 cp configs/be3600.config .config
@@ -237,6 +240,12 @@ is the stock image plus `ath12k` debug messages (`ath12k.debug_mask=`),
 images were built from, so `./scripts/feeds update -a` fetches exactly those.
 Dropping the `^<commit>` suffixes follows the feeds' current heads instead,
 which this port has not been tested against.
+
+`apply-feed-patches.sh` then applies `feeds-patches/<feed>/*.patch` to those
+checkouts: single package bumps backported from the feeds' heads, without
+moving the whole pin. It skips a patch that is already applied, so running it
+twice is harmless. Run it again after every `./scripts/feeds update`, which
+resets the feeds.
 
 The wireless firmware for both radios ships as the rootfs overlay under
 `files/lib/firmware/ath12k/` (tracked in git; the tree's `.gitignore`
@@ -312,6 +321,7 @@ Everything is in the commits on top of `b12c854`:
 | `files/lib/firmware/ath12k/{IPQ5332,QCN6432}/hw1.0/` | wireless firmware and the 5 GHz board data container |
 | `configs/` | build seeds: stock, extended, debug |
 | `feeds.conf.default` | package feeds pinned to the tested revisions |
+| `feeds-patches/packages/0001` | Go 1.27.4 and Tailscale 1.106.4, backported from the packages feed (`db68036ba5`, `bff6d6593f`); applied by `scripts/gl-be3600/apply-feed-patches.sh` |
 | `.gitignore` | re-includes `/files` so the firmware overlay is tracked |
 | `scripts/gl-be3600/` | NAND backup script; generators for patch 320, the board data containers and the spinner's and status pages' fonts |
 
