@@ -1,0 +1,12 @@
+#!/bin/sh
+# The side slide switch (gpio-keys BTN_0, EV_SW, GPIO35 active high):
+# "pressed" = back position, "released" = front position.
+
+case "$ACTION" in
+pressed) pos=back ;;
+released) pos=front ;;
+*) exit 0 ;;
+esac
+
+/usr/libexec/side-switch apply "$pos"
+return 0
